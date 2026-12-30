@@ -4,7 +4,7 @@
 # ============================================
 # Stage 1: Build
 # ============================================
-FROM golang:1.21-alpine AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git ca-certificates tzdata
@@ -25,7 +25,7 @@ ARG COMMIT=none
 ARG BUILD_DATE=unknown
 
 # Build the binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 go build \
     -ldflags "-s -w \
         -X main.version=${VERSION} \
         -X main.commit=${COMMIT} \
@@ -36,7 +36,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
 # ============================================
 # Stage 2: Runtime
 # ============================================
-FROM alpine:3.19
+FROM alpine:3.25
 
 # Install runtime dependencies
 RUN apk add --no-cache ca-certificates tzdata
@@ -63,7 +63,7 @@ EXPOSE 8080 9090
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:9090/metrics || exit 1
+    CMD wget -q -O /dev/null http://localhost:9090/metrics || exit 1
 
 # Default config location
 ENV PROXY_SERVER_ADDRESS=":8080"

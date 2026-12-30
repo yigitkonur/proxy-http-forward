@@ -1,11 +1,14 @@
-// Package handler provides HTTP request handling for the proxy server.
+// Package handler implements HTTP forwarding and CONNECT tunnelling.
 package handler
 
 import (
-	"fmt"
+	"context"
+	"errors"
 	"io"
 	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,200 +20,196 @@ import (
 	"github.com/yigitkonur/proxy-http-forward/pkg/pool"
 )
 
-// hopByHopHeaders lists headers that should not be forwarded.
-var hopByHopHeaders = []string{
-	"Connection",
-	"Keep-Alive",
-	"Proxy-Authenticate",
-	"Proxy-Authorization",
-	"TE",
-	"Trailers",
-	"Transfer-Encoding",
-	"Upgrade",
-}
-
-// Handler handles HTTP proxy requests.
 type Handler struct {
 	pool    *pool.Pool
 	metrics *metrics.Metrics
 	logger  *zap.SugaredLogger
 	config  config.ProxyConfig
+	idle    time.Duration
+	tunnels context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	active  sync.WaitGroup
 }
 
-// New creates a new Handler.
 func New(p *pool.Pool, m *metrics.Metrics, logger *zap.SugaredLogger, cfg config.ProxyConfig) *Handler {
-	return &Handler{
-		pool:    p,
-		metrics: m,
-		logger:  logger,
-		config:  cfg,
-	}
+	return NewWithIdleTimeout(p, m, logger, cfg, 2*time.Minute)
 }
 
-// HandleRequest is the main request handler for the proxy.
+func NewWithIdleTimeout(p *pool.Pool, m *metrics.Metrics, logger *zap.SugaredLogger, cfg config.ProxyConfig, idle time.Duration) *Handler {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Handler{pool: p, metrics: m, logger: logger, config: cfg, idle: idle, tunnels: ctx, cancel: cancel}
+}
+
+// HandleRequest uses the request target, never the client-supplied Host, for routing.
 func (h *Handler) HandleRequest(ctx *fasthttp.RequestCtx) {
 	start := time.Now()
-	h.metrics.IncrementConnections()
-	defer h.metrics.DecrementConnections()
-
 	method := string(ctx.Method())
-
-	// Handle HTTP CONNECT method for HTTPS tunneling
+	target := string(ctx.Request.Header.RequestURI())
 	if method == fasthttp.MethodConnect {
-		h.handleConnect(ctx, start)
+		h.handleConnect(ctx, target, start)
 		return
 	}
-
-	// Handle regular HTTP proxy requests
-	h.handleHTTP(ctx, start)
-}
-
-// handleHTTP proxies regular HTTP requests.
-func (h *Handler) handleHTTP(ctx *fasthttp.RequestCtx, start time.Time) {
-	method := string(ctx.Method())
-
-	// Prepare the outgoing request
+	h.metrics.IncrementConnections()
+	u, err := url.ParseRequestURI(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.Contains(u.Host, ",") {
+		h.fail(ctx, method, start, 400, "invalid_target")
+		return
+	}
 	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
+	ctx.Request.Header.CopyTo(&req.Header)
+	stripHopHeaders(&req.Header)
+	req.Header.SetHost(u.Host)
+	req.Header.Del("Expect") // fasthttp already handled 100-continue.
+	chain := make([]string, 0, 2)
+	for _, value := range req.Header.PeekAll("X-Forwarded-For") {
+		chain = append(chain, string(value))
+	}
+	chain = append(chain, ctx.RemoteIP().String())
+	req.Header.Del("X-Forwarded-For")
+	req.Header.Set("X-Forwarded-For", strings.Join(chain, ", "))
 
-	// Copy request from context
-	ctx.Request.CopyTo(req)
-
-	// Remove hop-by-hop headers
-	removeHopByHopHeaders(&req.Header)
-
-	// Add X-Forwarded-For header
-	clientIP := ctx.RemoteIP().String()
-	if xff := string(req.Header.Peek("X-Forwarded-For")); xff != "" {
-		req.Header.Set("X-Forwarded-For", xff+", "+clientIP)
+	size := ctx.Request.Header.ContentLength()
+	upload := bodyReader{limit: h.config.MaxRequestBytes}
+	if upload.exceeds(int64(size)) {
+		h.fail(ctx, method, start, 413, "request_too_large")
+		return
+	}
+	if ctx.Request.IsBodyStream() {
+		upload.src = ctx.Request.BodyStream()
+		req.SetBodyStream(&upload, size)
 	} else {
-		req.Header.Set("X-Forwarded-For", clientIP)
+		body := ctx.Request.Body()
+		upload.n = int64(len(body))
+		req.SetBodyRaw(body)
 	}
-
-	// Execute the request
-	err := h.pool.DoTimeout(req, resp, h.config.ResponseTimeout)
+	resp := fasthttp.AcquireResponse()
+	resp.StreamBody = true
+	err = h.pool.DoTimeout(req, resp, h.config.ResponseTimeout)
+	h.metrics.BytesReceived.WithLabelValues("http").Add(float64(upload.n))
 	if err != nil {
-		h.handleError(ctx, start, method, "http", err, "upstream_request_failed")
+		fasthttp.ReleaseResponse(resp)
+		if upload.overflow {
+			h.fail(ctx, method, start, 413, "request_too_large")
+			return
+		}
+		h.fail(ctx, method, start, errorStatus(err), "upstream_request_failed")
 		return
 	}
-
-	// Copy response back to context
-	resp.CopyTo(&ctx.Response)
-
-	// Remove hop-by-hop headers from response
-	removeResponseHopByHopHeaders(&ctx.Response.Header)
-
-	// Record metrics
-	duration := time.Since(start).Seconds()
-	status := strconv.Itoa(resp.StatusCode())
-	h.metrics.RecordRequest(method, status, "http", duration)
-	h.metrics.BytesSent.WithLabelValues("http").Add(float64(len(resp.Body())))
-	h.metrics.BytesReceived.WithLabelValues("http").Add(float64(len(req.Body())))
-
-	h.logger.Debugw("proxied http request",
-		"method", method,
-		"uri", string(ctx.RequestURI()),
-		"status", status,
-		"duration", duration,
-	)
-}
-
-// handleConnect handles HTTPS CONNECT tunneling.
-func (h *Handler) handleConnect(ctx *fasthttp.RequestCtx, start time.Time) {
-	h.metrics.IncrementTunnels()
-	defer h.metrics.DecrementTunnels()
-
-	host := string(ctx.Host())
-
-	// Ensure the host has a port
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		host = net.JoinHostPort(host, "443")
-	}
-
-	// Connect to the destination
-	destConn, err := net.DialTimeout("tcp", host, h.config.DialTimeout)
-	if err != nil {
-		h.handleError(ctx, start, "CONNECT", "tunnel", err, "dial_failed")
+	size = resp.Header.ContentLength()
+	download := bodyReader{src: resp.BodyStream(), limit: h.config.MaxResponseBytes}
+	if resp.IsBodyStream() && download.exceeds(int64(size)) {
+		fasthttp.ReleaseResponse(resp)
+		h.fail(ctx, method, start, 502, "response_too_large")
 		return
 	}
-
-	// Send 200 Connection Established
-	ctx.SetStatusCode(fasthttp.StatusOK)
-	ctx.Response.SetBodyRaw(nil)
-
-	// Hijack the connection for bidirectional tunneling
-	ctx.Hijack(func(clientConn net.Conn) {
-		h.tunnel(clientConn, destConn, host, start)
-	})
+	status := resp.StatusCode()
+	if !resp.IsBodyStream() {
+		defer fasthttp.ReleaseResponse(resp)
+		resp.CopyTo(&ctx.Response)
+		stripHopHeaders(&ctx.Response.Header)
+		h.finish(method, status, start, int64(len(resp.Body())))
+		return
+	}
+	resp.Header.CopyTo(&ctx.Response.Header)
+	stripHopHeaders(&ctx.Response.Header)
+	// The server writes after HandleRequest returns. Keep the upstream response
+	// alive through the last read, including when the downstream disconnects.
+	ctx.Response.ImmediateHeaderFlush = true
+	ctx.Response.SetBodyStream(&responseStream{
+		bodyReader: download,
+		resp:       resp,
+		finish: func(n int64, err error) {
+			if err != nil {
+				h.metrics.RecordError("http", "response_stream_failed")
+			}
+			h.finish(method, status, start, n)
+		},
+	}, size)
 }
 
-// tunnel creates a bidirectional tunnel between client and destination.
-func (h *Handler) tunnel(clientConn, destConn net.Conn, host string, start time.Time) {
-	defer clientConn.Close()
-	defer destConn.Close()
-
-	var wg sync.WaitGroup
-	var clientToServer, serverToClient int64
-
-	// Client -> Server
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		clientToServer, _ = io.Copy(destConn, clientConn)
-	}()
-
-	// Server -> Client
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		serverToClient, _ = io.Copy(clientConn, destConn)
-	}()
-
-	wg.Wait()
-
-	// Record metrics
-	duration := time.Since(start).Seconds()
-	h.metrics.RecordRequest("CONNECT", "200", "tunnel", duration)
-	h.metrics.BytesSent.WithLabelValues("tunnel").Add(float64(serverToClient))
-	h.metrics.BytesReceived.WithLabelValues("tunnel").Add(float64(clientToServer))
-
-	h.logger.Debugw("tunnel closed",
-		"host", host,
-		"duration", duration,
-		"bytes_sent", serverToClient,
-		"bytes_received", clientToServer,
-	)
+func (h *Handler) finish(method string, status int, start time.Time, n int64) {
+	h.logger.Debugw("HTTP request completed", "method", method, "status", status, "duration", time.Since(start))
+	h.metrics.RecordRequest(method, strconv.Itoa(status), "http", time.Since(start).Seconds())
+	h.metrics.BytesSent.WithLabelValues("http").Add(float64(n))
+	h.metrics.DecrementConnections()
 }
 
-// handleError handles and logs errors.
-func (h *Handler) handleError(ctx *fasthttp.RequestCtx, start time.Time, method, reqType string, err error, reason string) {
-	duration := time.Since(start).Seconds()
-
-	ctx.Error(fmt.Sprintf("Proxy error: %v", err), fasthttp.StatusBadGateway)
-
-	h.metrics.RecordRequest(method, "502", reqType, duration)
-	h.metrics.RecordError(reqType, reason)
-
-	h.logger.Warnw("proxy error",
-		"method", method,
-		"type", reqType,
-		"error", err.Error(),
-		"reason", reason,
-	)
+func (h *Handler) fail(ctx *fasthttp.RequestCtx, method string, start time.Time, status int, reason string) {
+	ctx.Error(fasthttp.StatusMessage(status), status)
+	ctx.SetConnectionClose()
+	h.metrics.RecordError("http", reason)
+	h.logger.Warnw("proxy request failed", "status", status, "reason", reason)
+	h.finish(method, status, start, 0)
 }
 
-// removeHopByHopHeaders removes hop-by-hop headers from the header.
-func removeHopByHopHeaders(header *fasthttp.RequestHeader) {
-	for _, h := range hopByHopHeaders {
-		header.Del(h)
+func errorStatus(err error) int {
+	var ne net.Error
+	switch {
+	case errors.Is(err, pool.ErrSelfTarget):
+		return 400
+	case errors.Is(err, fasthttp.ErrTimeout) || errors.As(err, &ne) && ne.Timeout():
+		return 504
+	default:
+		return 502
 	}
 }
 
-// removeResponseHopByHopHeaders removes hop-by-hop headers from response header.
-func removeResponseHopByHopHeaders(header *fasthttp.ResponseHeader) {
-	for _, h := range hopByHopHeaders {
-		header.Del(h)
+// Both fasthttp parsers normalize field names. Collect tokens from every
+// Connection field before deleting any of them. Stream writers own framing.
+func stripHopHeaders(header interface {
+	PeekAll(string) [][]byte
+	Del(string)
+}) {
+	var names []string
+	for _, line := range header.PeekAll("Connection") {
+		for name := range strings.SplitSeq(string(line), ",") {
+			names = append(names, strings.TrimSpace(name))
+		}
 	}
+	for _, name := range names {
+		if !strings.EqualFold(name, "Content-Length") {
+			header.Del(name)
+		}
+	}
+	for _, name := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Trailer", "Trailers", "Transfer-Encoding", "Upgrade"} {
+		header.Del(name)
+	}
+}
+
+// bodyReader probes one byte past the configured limit without forwarding it.
+// This distinguishes an exact-length chunked message from a truncated one.
+type bodyReader struct {
+	src      io.Reader
+	limit, n int64
+	overflow bool
+}
+
+func (b *bodyReader) exceeds(n int64) bool { return b.limit > 0 && n > b.limit }
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	if b.limit > 0 && int64(len(p)) > b.limit-b.n {
+		p = p[:b.limit-b.n+1]
+	}
+	n, err := b.src.Read(p)
+	if b.exceeds(b.n + int64(n)) {
+		b.overflow = true
+		n--
+		err = fasthttp.ErrBodyTooLarge
+	}
+	b.n += int64(n)
+	return n, err
+}
+
+type responseStream struct {
+	bodyReader
+	resp   *fasthttp.Response
+	finish func(int64, error)
+}
+
+func (s *responseStream) CloseWithError(err error) error {
+	defer fasthttp.ReleaseResponse(s.resp)
+	s.finish(s.n, err)
+	return s.src.(fasthttp.ReadCloserWithError).CloseWithError(err)
 }

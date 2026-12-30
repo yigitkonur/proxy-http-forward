@@ -1,7 +1,8 @@
 package test
 
 import (
-	"sync"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,19 +15,6 @@ import (
 	"github.com/yigitkonur/proxy-http-forward/pkg/metrics"
 	"github.com/yigitkonur/proxy-http-forward/pkg/pool"
 )
-
-// Shared metrics instance to avoid duplicate registration
-var (
-	testMetrics     *metrics.Metrics
-	testMetricsOnce sync.Once
-)
-
-func getTestMetrics() *metrics.Metrics {
-	testMetricsOnce.Do(func() {
-		testMetrics = metrics.New()
-	})
-	return testMetrics
-}
 
 func TestConfigLoad(t *testing.T) {
 	t.Run("loads defaults when no config file", func(t *testing.T) {
@@ -64,10 +52,12 @@ func TestPoolCreation(t *testing.T) {
 	client := p.Get()
 	assert.NotNil(t, client)
 	p.Put(client)
+	require.Same(t, client, p.Get())
+	p.Close()
 }
 
 func TestMetrics(t *testing.T) {
-	m := getTestMetrics()
+	m := metrics.New()
 	require.NotNil(t, m)
 
 	// Test recording metrics (won't panic on duplicate registration)
@@ -87,7 +77,7 @@ func TestHandlerCreation(t *testing.T) {
 	}
 
 	p := pool.New(cfg)
-	m := getTestMetrics() // Reuse shared metrics
+	m := metrics.New()
 	logger, _ := zap.NewDevelopment()
 
 	h := handler.New(p, m, logger.Sugar(), cfg)
@@ -148,4 +138,43 @@ func TestConfigValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	require.NoError(t, os.WriteFile("config.json", []byte("unrelated"), 0600))
+	require.NoError(t, os.WriteFile("config.yaml", []byte("server:\n  address: 127.0.0.1:3000\nproxy:\n  dial_timeout: 7s\n"), 0600))
+	t.Setenv("PROXY_SERVER_ADDRESS", "127.0.0.1:3100")
+	t.Setenv("PROXY_PROXY_MAX_REQUEST_BYTES", "1024")
+	t.Setenv("PROXY_METRICS_ENABLED", "false")
+	cfg, err := config.Load("")
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1:3100", cfg.Server.Address)
+	require.Equal(t, int64(1024), cfg.Proxy.MaxRequestBytes)
+	require.Equal(t, 7*time.Second, cfg.Proxy.DialTimeout)
+	require.False(t, cfg.Metrics.Enabled)
+	explicit := filepath.Join(dir, "custom.yaml")
+	_, err = config.Load(explicit)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.WriteFile(explicit, []byte("proxy:\n  dial_timeout: 3s\n"), 0600))
+	cfg, err = config.Load(explicit)
+	require.NoError(t, err)
+	require.Equal(t, 3*time.Second, cfg.Proxy.DialTimeout)
+	for _, input := range []string{"server: {idle_timeout: -1s}", "server: {max_requests_per_conn: -1}", "proxy: {response_timeout: -1s}", "proxy: {max_response_bytes: -1}", "logging: {format: wrong}", "metrics: {path: relative}", "server: ["} {
+		t.Setenv("PROXY_METRICS_ENABLED", "true")
+		require.NoError(t, os.WriteFile(explicit, []byte(input), 0600))
+		_, err = config.Load(explicit)
+		require.Error(t, err, input)
+	}
+}
+
+func TestEmptyMetricsPath(t *testing.T) {
+	t.Setenv("PROXY_METRICS_PATH", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("metrics: {enabled: true, path: ''}"), 0600))
+	cfg, err := config.Load(path)
+	require.NoError(t, err)
+	require.Equal(t, "/metrics", cfg.Metrics.Path)
 }

@@ -61,11 +61,11 @@ dev: ## Run in development mode with hot reload (requires air)
 ## Testing targets
 test: ## Run tests
 	@echo "Running tests..."
-	$(GOTEST) -v -race -cover ./...
+	$(GOTEST) -v -race -coverpkg=./... -cover ./...
 
 test-coverage: ## Run tests with coverage report
 	@echo "Running tests with coverage..."
-	$(GOTEST) -v -race -coverprofile=coverage.out ./...
+	$(GOTEST) -v -race -coverpkg=./... -coverprofile=coverage.out ./...
 	$(GOCMD) tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report: coverage.html"
 

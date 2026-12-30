@@ -2,9 +2,13 @@
 package metrics
 
 import (
+	"context"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -13,6 +17,7 @@ import (
 
 // Metrics holds all Prometheus metrics for the proxy.
 type Metrics struct {
+	registry          *prometheus.Registry
 	RequestsTotal     *prometheus.CounterVec
 	RequestDuration   *prometheus.HistogramVec
 	ActiveConnections prometheus.Gauge
@@ -24,8 +29,12 @@ type Metrics struct {
 
 // New creates and registers all metrics.
 func New() *Metrics {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	factory := promauto.With(registry)
 	return &Metrics{
-		RequestsTotal: promauto.NewCounterVec(
+		registry: registry,
+		RequestsTotal: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "proxy",
 				Name:      "requests_total",
@@ -33,7 +42,7 @@ func New() *Metrics {
 			},
 			[]string{"method", "status", "type"},
 		),
-		RequestDuration: promauto.NewHistogramVec(
+		RequestDuration: factory.NewHistogramVec(
 			prometheus.HistogramOpts{
 				Namespace: "proxy",
 				Name:      "request_duration_seconds",
@@ -42,14 +51,14 @@ func New() *Metrics {
 			},
 			[]string{"method", "type"},
 		),
-		ActiveConnections: promauto.NewGauge(
+		ActiveConnections: factory.NewGauge(
 			prometheus.GaugeOpts{
 				Namespace: "proxy",
 				Name:      "active_connections",
 				Help:      "Number of active client connections",
 			},
 		),
-		BytesSent: promauto.NewCounterVec(
+		BytesSent: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "proxy",
 				Name:      "bytes_sent_total",
@@ -57,7 +66,7 @@ func New() *Metrics {
 			},
 			[]string{"type"},
 		),
-		BytesReceived: promauto.NewCounterVec(
+		BytesReceived: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "proxy",
 				Name:      "bytes_received_total",
@@ -65,7 +74,7 @@ func New() *Metrics {
 			},
 			[]string{"type"},
 		),
-		ErrorsTotal: promauto.NewCounterVec(
+		ErrorsTotal: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "proxy",
 				Name:      "errors_total",
@@ -73,7 +82,7 @@ func New() *Metrics {
 			},
 			[]string{"type", "reason"},
 		),
-		TunnelConnections: promauto.NewGauge(
+		TunnelConnections: factory.NewGauge(
 			prometheus.GaugeOpts{
 				Namespace: "proxy",
 				Name:      "tunnel_connections",
@@ -85,6 +94,11 @@ func New() *Metrics {
 
 // RecordRequest records a completed request.
 func (m *Metrics) RecordRequest(method, status, reqType string, duration float64) {
+	switch method {
+	case "GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH", "CONNECT", "TRACE":
+	default:
+		method = "OTHER"
+	}
 	m.RequestsTotal.WithLabelValues(method, status, reqType).Inc()
 	m.RequestDuration.WithLabelValues(method, reqType).Observe(duration)
 }
@@ -116,30 +130,43 @@ func (m *Metrics) DecrementTunnels() {
 
 // Server starts the metrics HTTP server.
 type Server struct {
-	cfg    config.MetricsConfig
 	server *http.Server
 }
 
 // NewServer creates a new metrics server.
 func NewServer(cfg config.MetricsConfig) *Server {
-	mux := http.NewServeMux()
-	mux.Handle(cfg.Path, promhttp.Handler())
+	return New().Server(cfg)
+}
 
-	return &Server{
-		cfg: cfg,
-		server: &http.Server{
-			Addr:    cfg.Address,
-			Handler: mux,
-		},
+// Server exposes only this instance's registry.
+func (m *Metrics) Server(cfg config.MetricsConfig) *Server {
+	path := cfg.Path
+	if path == "" {
+		path = config.DefaultMetricsPath
 	}
+	handler := promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
+	return &Server{server: &http.Server{
+		Addr:              cfg.Address,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       time.Minute,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != path {
+				http.NotFound(w, r)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
+	}}
 }
 
-// Start starts the metrics server.
-func (s *Server) Start() error {
-	return s.server.ListenAndServe()
-}
-
-// Shutdown gracefully shuts down the metrics server.
-func (s *Server) Shutdown() error {
-	return s.server.Close()
+func (s *Server) Start() error                { return s.server.ListenAndServe() }
+func (s *Server) Serve(ln net.Listener) error { return s.server.Serve(ln) }
+func (s *Server) Shutdown() error             { return s.server.Close() }
+func (s *Server) ShutdownWithContext(ctx context.Context) error {
+	if err := s.server.Shutdown(ctx); err != nil {
+		s.server.Close()
+		return err
+	}
+	return nil
 }
