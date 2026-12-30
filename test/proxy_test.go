@@ -169,3 +169,12 @@ func TestConfigPrecedence(t *testing.T) {
 		require.Error(t, err, input)
 	}
 }
+
+func TestEmptyMetricsPath(t *testing.T) {
+	t.Setenv("PROXY_METRICS_PATH", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("metrics: {enabled: true, path: ''}"), 0600))
+	cfg, err := config.Load(path)
+	require.NoError(t, err)
+	require.Equal(t, "/metrics", cfg.Metrics.Path)
+}

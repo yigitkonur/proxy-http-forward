@@ -19,6 +19,9 @@ import (
 	"github.com/yigitkonur/proxy-http-forward/pkg/pool"
 )
 
+// ShutdownTimeout is the drain budget for signals and listener failures.
+const ShutdownTimeout = 30 * time.Second
+
 // Server is single-use. A failed bind starts neither service.
 type Server struct {
 	config                  config.Config
@@ -54,10 +57,16 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	return s.waitForServers(results, count, ShutdownTimeout)
+}
+
+func (s *Server) waitForServers(results <-chan error, count int, timeout time.Duration) error {
 	var serveErr error
 	for range count {
 		if err := <-results; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr = errors.Join(serveErr, err, s.Shutdown())
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			serveErr = errors.Join(serveErr, err, s.ShutdownWithContext(ctx))
+			cancel()
 		}
 	}
 	return serveErr

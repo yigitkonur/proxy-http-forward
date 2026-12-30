@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/yigitkonur/proxy-http-forward/pkg/config"
 	"github.com/yigitkonur/proxy-http-forward/pkg/log"
@@ -77,7 +76,7 @@ func run() error {
 	case <-signals.Done():
 		stop()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), proxy.ShutdownTimeout)
 	defer cancel()
 	if err := server.ShutdownWithContext(ctx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)

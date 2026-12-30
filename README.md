@@ -32,13 +32,13 @@ curl --noproxy '' -x http://127.0.0.1:8080 --proxytunnel http://127.0.0.1:8000/
 curl --noproxy '*' http://127.0.0.1:9090/metrics | grep '^proxy_requests_total'
 ```
 
-Both requests should print the greeting. The metrics show one HTTP request and one CONNECT. Sending a direct GET to port 8080 returns 400. Send SIGINT or SIGTERM to stop the proxy. It closes tunnels, drains HTTP and metrics under a shared 30-second deadline, then closes outstanding connections. Bind or shutdown failures exit nonzero.
+Both requests should print the greeting. The metrics show one HTTP request and one CONNECT. Sending a direct GET to port 8080 returns 400. Send SIGINT or SIGTERM to stop the proxy. It closes tunnels, drains HTTP and metrics under a shared 30-second deadline, then closes outstanding connections. A listener failure triggers the same 30-second drain budget. Bind or shutdown failures exit nonzero.
 
 ## Configuration
 
 The CLI accepts `-config PATH` or searches the working directory, `/etc/proxy`, then `~/.proxy`. Each directory is checked for `config.yaml`, then `config.yml`. Only the first file is read. Missing explicit files and invalid settings fail startup. With no discovered file the [sample settings](config.yaml) apply.
 
-Nonempty environment variables override file values. Use `PROXY_<SECTION>_<KEY>`, for example `PROXY_PROXY_DIAL_TIMEOUT=2s`, `PROXY_METRICS_ENABLED=false` or `PROXY_LOGGING_LEVEL=debug`. The metrics path is a literal absolute path. A port of zero requests an ephemeral port. Embedded callers can read the bound addresses with `Server.Addresses()`.
+Nonempty environment variables override file values. Use `PROXY_<SECTION>_<KEY>`, for example `PROXY_PROXY_DIAL_TIMEOUT=2s`, `PROXY_METRICS_ENABLED=false` or `PROXY_LOGGING_LEVEL=debug`. The metrics path is a literal absolute path. An empty or omitted path defaults to `/metrics`. A port of zero requests an ephemeral port. Embedded callers can read the bound addresses with `Server.Addresses()`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

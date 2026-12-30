@@ -142,7 +142,7 @@ func NewServer(cfg config.MetricsConfig) *Server {
 func (m *Metrics) Server(cfg config.MetricsConfig) *Server {
 	path := cfg.Path
 	if path == "" {
-		path = "/metrics"
+		path = config.DefaultMetricsPath
 	}
 	handler := promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 	return &Server{server: &http.Server{

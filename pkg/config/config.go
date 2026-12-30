@@ -48,6 +48,9 @@ type LoggingConfig struct {
 	Output string `mapstructure:"output"`
 }
 
+// DefaultMetricsPath applies to both omitted and explicitly empty paths.
+const DefaultMetricsPath = "/metrics"
+
 // MetricsConfig holds Prometheus metrics configuration.
 type MetricsConfig struct {
 	Enabled bool   `mapstructure:"enabled"`
@@ -89,8 +92,8 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 
-	if cfg.Metrics.Enabled && cfg.Metrics.Path == "" {
-		return nil, fmt.Errorf("metrics.path cannot be empty")
+	if cfg.Metrics.Path == "" {
+		cfg.Metrics.Path = DefaultMetricsPath
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
@@ -144,7 +147,7 @@ func setDefaults(v *viper.Viper) {
 	// Metrics defaults
 	v.SetDefault("metrics.enabled", true)
 	v.SetDefault("metrics.address", ":9090")
-	v.SetDefault("metrics.path", "/metrics")
+	v.SetDefault("metrics.path", DefaultMetricsPath)
 }
 
 // Validate checks the configuration for errors.
