@@ -1,19 +1,21 @@
-# Go Native Squid Proxy Configuration
+# proxy-http-forward listens on all interfaces by default without authentication.
 # All settings can be overridden via environment variables with PROXY_ prefix
-# Example: PROXY_SERVER_ADDRESS=":9090" overrides server.address
+# Example: PROXY_SERVER_ADDRESS="127.0.0.1:8080" overrides server.address
 
 server:
   address: ":8080"           # Address to listen on
   read_timeout: 30s          # Read timeout for connections
   write_timeout: 30s         # Write timeout for connections
-  idle_timeout: 120s         # Idle timeout for keep-alive connections
+  idle_timeout: 120s         # Keep-alive and CONNECT inactivity timeout
   max_conns_per_ip: 10000    # Maximum connections per IP address
   max_requests_per_conn: 0   # Max requests per connection (0 = unlimited)
 
 proxy:
   dial_timeout: 10s          # Timeout for dialing upstream
-  response_timeout: 60s      # Timeout waiting for upstream response
-  max_idle_conns: 1000       # Maximum idle connections to keep
+  response_timeout: 60s      # HTTP exchange deadline including body transfer
+  max_idle_conns: 1000       # Shared HTTP connection limit per upstream host
+  max_request_bytes: 0       # HTTP upload limit (0 = unlimited)
+  max_response_bytes: 0      # HTTP download limit (0 = unlimited)
 
 logging:
   level: "info"              # Log level: debug, info, warn, error

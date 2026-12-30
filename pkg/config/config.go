@@ -4,6 +4,10 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,9 +34,11 @@ type ServerConfig struct {
 
 // ProxyConfig holds proxy-specific configuration.
 type ProxyConfig struct {
-	DialTimeout     time.Duration `mapstructure:"dial_timeout"`
-	ResponseTimeout time.Duration `mapstructure:"response_timeout"`
-	MaxIdleConns    int           `mapstructure:"max_idle_conns"`
+	DialTimeout      time.Duration `mapstructure:"dial_timeout"`
+	ResponseTimeout  time.Duration `mapstructure:"response_timeout"`
+	MaxRequestBytes  int64         `mapstructure:"max_request_bytes"`
+	MaxResponseBytes int64         `mapstructure:"max_response_bytes"`
+	MaxIdleConns     int           `mapstructure:"max_idle_conns"`
 }
 
 // LoggingConfig holds logging configuration.
@@ -58,16 +64,19 @@ func Load(configPath string) (*Config, error) {
 	// Set defaults
 	setDefaults(v)
 
-	// Configure viper
-	v.SetConfigName("config")
 	v.SetConfigType("yaml")
-
+	if configPath == "" {
+		var err error
+		configPath, err = discover()
+		if err != nil {
+			return nil, err
+		}
+	}
 	if configPath != "" {
 		v.SetConfigFile(configPath)
-	} else {
-		v.AddConfigPath(".")
-		v.AddConfigPath("/etc/proxy/")
-		v.AddConfigPath("$HOME/.proxy/")
+		if err := v.ReadInConfig(); err != nil {
+			return nil, fmt.Errorf("read %s: %w", configPath, err)
+		}
 	}
 
 	// Environment variable support
@@ -75,24 +84,39 @@ func Load(configPath string) (*Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 
-	// Read config file (ignore error if not found)
-	if err := v.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
-		}
-		// Config file not found; use defaults and env vars
-	}
-
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 
+	if cfg.Metrics.Enabled && cfg.Metrics.Path == "" {
+		return nil, fmt.Errorf("metrics.path cannot be empty")
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
 
 	return &cfg, nil
+}
+
+// Only discover documented YAML names. Unrelated config.json or .env files
+// in a working directory must not silently take precedence over config.yaml.
+func discover() (string, error) {
+	dirs := []string{".", "/etc/proxy"}
+	if home, err := os.UserHomeDir(); err == nil {
+		dirs = append(dirs, filepath.Join(home, ".proxy"))
+	}
+	for _, dir := range dirs {
+		for _, name := range []string{"config.yaml", "config.yml"} {
+			path := filepath.Join(dir, name)
+			if _, err := os.Stat(path); err == nil {
+				return path, nil
+			} else if !os.IsNotExist(err) {
+				return "", err
+			}
+		}
+	}
+	return "", nil
 }
 
 // setDefaults configures default values for all settings.
@@ -109,6 +133,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("proxy.dial_timeout", "10s")
 	v.SetDefault("proxy.response_timeout", "60s")
 	v.SetDefault("proxy.max_idle_conns", 1000)
+	v.SetDefault("proxy.max_request_bytes", 0)
+	v.SetDefault("proxy.max_response_bytes", 0)
 
 	// Logging defaults
 	v.SetDefault("logging.level", "info")
@@ -123,23 +149,50 @@ func setDefaults(v *viper.Viper) {
 
 // Validate checks the configuration for errors.
 func (c *Config) Validate() error {
-	if c.Server.Address == "" {
-		return fmt.Errorf("server.address cannot be empty")
+	if err := validateAddress("server.address", c.Server.Address); err != nil {
+		return err
 	}
-	if c.Server.MaxConnsPerIP < 0 {
-		return fmt.Errorf("server.max_conns_per_ip must be >= 0")
+	if c.Server.ReadTimeout < 0 || c.Server.WriteTimeout < 0 || c.Server.IdleTimeout < 0 {
+		return fmt.Errorf("server timeouts must be >= 0")
 	}
-	if c.Server.ReadTimeout < 0 {
-		return fmt.Errorf("server.read_timeout must be >= 0")
-	}
-	if c.Server.WriteTimeout < 0 {
-		return fmt.Errorf("server.write_timeout must be >= 0")
+	if c.Server.MaxConnsPerIP < 0 || c.Server.MaxRequestsPerConn < 0 {
+		return fmt.Errorf("server connection and request limits must be >= 0")
 	}
 	if c.Proxy.DialTimeout <= 0 {
 		return fmt.Errorf("proxy.dial_timeout must be > 0")
 	}
-	if c.Metrics.Enabled && c.Metrics.Address == "" {
-		return fmt.Errorf("metrics.address cannot be empty when metrics are enabled")
+	if c.Proxy.ResponseTimeout < 0 {
+		return fmt.Errorf("proxy.response_timeout must be >= 0")
+	}
+	if c.Proxy.MaxIdleConns < 0 || c.Proxy.MaxRequestBytes < 0 || c.Proxy.MaxResponseBytes < 0 {
+		return fmt.Errorf("proxy connection and body limits must be >= 0")
+	}
+	switch c.Logging.Format {
+	case "", "console", "json":
+	default:
+		return fmt.Errorf("logging.format must be console or json")
+	}
+	if c.Metrics.Enabled {
+		if err := validateAddress("metrics.address", c.Metrics.Address); err != nil {
+			return err
+		}
+		if path := c.Metrics.Path; path != "" && (!strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#{} \r\n\t")) {
+			return fmt.Errorf("metrics.path must be an absolute URL path")
+		}
+		if c.Metrics.Address == c.Server.Address && !strings.HasSuffix(c.Server.Address, ":0") {
+			return fmt.Errorf("metrics.address must differ from server.address")
+		}
+	}
+	return nil
+}
+
+func validateAddress(key, addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		_, err = strconv.ParseUint(port, 10, 16)
+	}
+	if err != nil {
+		return fmt.Errorf("%s must be host:port with a numeric port: %w", key, err)
 	}
 	return nil
 }

@@ -23,6 +23,13 @@ var (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	// Parse command line flags
 	configPath := flag.String("config", "", "Path to configuration file")
 	showVersion := flag.Bool("version", false, "Show version information")
@@ -33,21 +40,19 @@ func main() {
 		fmt.Printf("proxy-http-forward %s\n", version)
 		fmt.Printf("  commit:  %s\n", commit)
 		fmt.Printf("  built:   %s\n", buildDate)
-		os.Exit(0)
+		return nil
 	}
 
 	// Load configuration
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
 	// Initialize logger
 	logger, err := log.New(cfg.Logging)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to initialize logger: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialize logger: %w", err)
 	}
 	defer logger.Sync()
 
@@ -61,34 +66,25 @@ func main() {
 	// Create and start the proxy server
 	server := proxy.New(cfg, sugar)
 
-	// Handle graceful shutdown
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- server.Start() }()
 
-	// Start server in goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		if err := server.Start(); err != nil {
-			errChan <- err
-		}
-	}()
-
-	// Wait for shutdown signal or error
 	select {
-	case sig := <-quit:
-		sugar.Infow("received shutdown signal", "signal", sig.String())
-	case err := <-errChan:
-		sugar.Errorw("server error", "error", err)
+	case err := <-done:
+		return err
+	case <-signals.Done():
+		stop()
 	}
-
-	// Graceful shutdown with timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	if err := server.ShutdownWithContext(ctx); err != nil {
-		sugar.Errorw("shutdown error", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("shutdown: %w", err)
 	}
-
+	if err := <-done; err != nil {
+		return err
+	}
 	sugar.Info("server stopped gracefully")
+	return nil
 }

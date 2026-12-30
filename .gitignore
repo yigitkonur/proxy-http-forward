@@ -6,7 +6,7 @@
 *.dylib
 build/
 dist/
-proxy
+/proxy
 
 # Test artifacts
 *.test
